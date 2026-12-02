@@ -1,4 +1,5 @@
 name: build
+# fork CI trigger for vulkan-device-lost testing (not part of the patch)
 
 on:
   push:
