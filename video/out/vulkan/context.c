@@ -149,6 +149,7 @@ struct priv {
     struct ra_ctx_params params;
     struct ra_tex proxy_tex;
     bool device_lost;
+    VkFence loss_probe;
 };
 
 static const struct ra_swapchain_fns vulkan_swapchain;
@@ -176,6 +177,10 @@ void ra_vk_ctx_uninit(struct ra_ctx *ctx)
         ctx->ra->fns->destroy(ctx->ra);
         ctx->ra = NULL;
     }
+
+    if (vk->vulkan && p->loss_probe)
+        vkDestroyFence(vk->vulkan->device, p->loss_probe, NULL);
+    p->loss_probe = VK_NULL_HANDLE;
 
     vk->gpu = NULL;
     pl_vulkan_destroy(&vk->vulkan);
@@ -520,6 +525,13 @@ bool ra_vk_ctx_init(struct ra_ctx *ctx, struct mpvk_ctx *vk,
         goto error;
 
     vk->gpu = vk->vulkan->gpu;
+
+    // Never submitted, so it stays unsignaled for as long as the device works;
+    // see check_device_lost(). Device loss detection just gets weaker without it.
+    VkFenceCreateInfo finfo = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+    if (vkCreateFence(vk->vulkan->device, &finfo, NULL, &p->loss_probe) != VK_SUCCESS)
+        p->loss_probe = VK_NULL_HANDLE;
+
     ctx->ra = ra_create_pl(vk->gpu, ctx->log);
     if (!ctx->ra)
         goto error;
@@ -583,7 +595,19 @@ static int color_depth(struct ra_swapchain *sw)
 static bool check_device_lost(struct ra_swapchain *sw)
 {
     struct priv *p = sw->priv;
-    if (!p->device_lost && p->vk->gpu && pl_gpu_is_failed(p->vk->gpu)) {
+    if (p->device_lost || !p->vk->gpu)
+        return p->device_lost;
+
+    bool lost = pl_gpu_is_failed(p->vk->gpu);
+    // libplacebo only marks the GPU as failed when submitting commands fails.
+    // A device lost while acquiring or presenting a swapchain image (e.g. a
+    // driver reset on Windows) is only logged, and since no frame gets
+    // rendered after that, nothing is submitted to notice it. A fence that
+    // was never submitted can only stop being VK_NOT_READY on device loss.
+    if (!lost && p->loss_probe)
+        lost = vkGetFenceStatus(p->vk->vulkan->device, p->loss_probe) != VK_NOT_READY;
+
+    if (lost) {
         p->device_lost = true;
         MP_ERR(sw->ctx, "Vulkan device lost\n");
         vo_event(sw->ctx->vo, VO_EVENT_GPU_CONTEXT_LOST);
